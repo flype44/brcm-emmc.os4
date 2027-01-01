@@ -1,0 +1,3 @@
+build/
+# uses paths of one machine
+tests/units_qemu.sh
