@@ -17,6 +17,7 @@ struct DiskUnit {
     uint32_t first, count;
     uint32_t number;
     BOOL hidden;
+    BOOL writable;
     volatile BOOL abort;
     UBYTE sense[18];
 };
@@ -42,4 +43,6 @@ BOOL serviceRequest(struct SdDevice* base);
 
 void performIO(struct IOStdReq* request);
 void performScsi(struct IOStdReq* request);
-LONG readBlocks(struct DiskUnit* unit, APTR data, uint64_t offset, ULONG length, ULONG* actual);
+
+enum Direction { FROM_DISK, TO_DISK };
+LONG moveBlocks(struct DiskUnit* unit, enum Direction direction, APTR data, uint64_t offset, ULONG length, ULONG* actual);

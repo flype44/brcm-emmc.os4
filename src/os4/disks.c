@@ -66,7 +66,7 @@ static bool addContainer(void* context, uint64_t first, uint64_t count)
     return addUnit(base, first, count) != NULL;
 }
 
-static void hideUnits(struct SdDevice* base)
+static void configureUnits(struct SdDevice* base)
 {
     struct ExecIFace* exec = base->exec;
     struct Resident* resident = exec->FindResident(CONFIG_NAME);
@@ -78,6 +78,10 @@ static void hideUnits(struct SdDevice* base)
 
     for (struct DiskUnit* unit = base->units; unit; unit = unit->next) {
         unit->hidden = unit->number < 32 && (config.hidden >> unit->number & 1);
+
+        // Never the whole card, whatever the file says: the boot partition of the Pi and the partition table are there.
+        unit->writable = unit->number > 0 && unit->number < 32 && (config.writable >> unit->number & 1) &&
+            !unit->hidden && !base->card.write_protected;
     }
 }
 
@@ -120,10 +124,10 @@ BOOL findDisks(struct SdDevice* base)
         exec->DebugPrintF("[brcm-emmc] partition table not fully read\n");
     }
 
-    hideUnits(base);
+    configureUnits(base);
     for (struct DiskUnit* unit = base->units; unit; unit = unit->next) {
         exec->DebugPrintF("[brcm-emmc] unit %ld: sector %lu, %lu sectors, %s\n", unit->number, unit->first, unit->count,
-            unit->hidden ? "hidden" : "read-only");
+            unit->hidden ? "hidden" : unit->writable ? "read and write" : "read-only");
     }
 
     return TRUE;

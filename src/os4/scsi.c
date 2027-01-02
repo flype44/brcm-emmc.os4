@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-// Derived from sata.device, src/scsi.c (AmigaPorts, MPL-2.0): the same SCSI-direct commands, for a card that is
-// read-only. They go through the same task and transfers as the trackdisk requests.
+// Derived from sata.device, src/scsi.c (AmigaPorts, MPL-2.0): the same SCSI-direct commands. They go through the same task and transfers as the trackdisk requests.
 #include "disk.h"
 
 #include <exec/errors.h>
@@ -247,7 +246,7 @@ void performScsi(struct IOStdReq* request)
 
             ULONG count = ten ? 8 : 4;
 
-            data[ten ? 3 : 2] = 0x80; // Write protected.
+            data[ten ? 3 : 2] = unit->writable ? 0 : 0x80; // Write protected.
             if (!(cdb[1] & 8)) {
                 data[ten ? 7 : 3] = 8;
                 writeBig(data + count + 1, unit->count > 0xffffff ? 0xffffff : unit->count, 3);
@@ -303,7 +302,8 @@ void performScsi(struct IOStdReq* request)
         case 0xaa:
         case 0x88:
         case 0x8a: {
-            if (cdb[0] & 2) {
+            enum Direction direction = cdb[0] & 2 ? TO_DISK : FROM_DISK;
+            if (direction == TO_DISK && !unit->writable) {
                 checkCondition(request, 7, 0x27); // Data protect.
                 break;
             }
@@ -333,7 +333,7 @@ void performScsi(struct IOStdReq* request)
                 count = length == 10 ? readBig(cdb + 7, 2) : readBig(cdb + (length == 16 ? 10 : 6), 4);
             }
 
-            if (count && !(scsi->scsi_Flags & SCSIF_READ)) {
+            if (count && !(scsi->scsi_Flags & SCSIF_READ) != (direction == TO_DISK)) {
                 request->io_Error = HFERR_Phase;
                 break;
             }
@@ -350,13 +350,13 @@ void performScsi(struct IOStdReq* request)
                 break;
             }
 
-            LONG error = readBlocks(unit, scsi->scsi_Data, lba * SD_BLOCK_BYTES, count * SD_BLOCK_BYTES,
+            LONG error = moveBlocks(unit, direction, scsi->scsi_Data, lba * SD_BLOCK_BYTES, count * SD_BLOCK_BYTES,
                 &scsi->scsi_Actual);
 
             if (error == IOERR_ABORTED) {
                 request->io_Error = error;
             } else if (error) {
-                checkCondition(request, 4, 0x44);
+                checkCondition(request, 4, direction == TO_DISK ? 0x0c : 0x44);
             }
 
             break;
@@ -368,7 +368,7 @@ void performScsi(struct IOStdReq* request)
                 goto invalid;
             }
 
-            // Nothing is ever written.
+            // Nothing is held back.
             break;
         default:
             checkCondition(request, 5, 0x20);

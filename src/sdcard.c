@@ -51,6 +51,7 @@ enum {
 enum {
     EVENT_COMMAND_DONE = 1 << 0,
     EVENT_TRANSFER_DONE = 1 << 1,
+    EVENT_WRITE_READY = 1 << 4,
     EVENT_READ_READY = 1 << 5,
     EVENT_ERROR = 1 << 15
 };
@@ -90,12 +91,15 @@ enum {
 #define SET_BLOCK_LENGTH (INDEX(16) | R1)
 #define READ_SINGLE (INDEX(17) | R1 | WITH_DATA | FROM_CARD)
 #define READ_MULTIPLE (INDEX(18) | R1 | WITH_DATA | FROM_CARD | MULTIPLE | COUNT_BLOCKS | AUTO_STOP)
+#define WRITE_SINGLE (INDEX(24) | R1 | WITH_DATA)
+#define WRITE_MULTIPLE (INDEX(25) | R1 | WITH_DATA | MULTIPLE | COUNT_BLOCKS | AUTO_STOP)
 #define OPERATING_CONDITION (INDEX(41) | R3) // after APP_COMMAND
 #define APP_COMMAND (INDEX(55) | R1)
 
 #define CARD_ERRORS 0xfdf90008U // R1: every error bit of the card status
 #define CARD_STATE(status) ((status) >> 9 & 15)
 enum { STATE_TRANSFER = 4 };
+#define CSD_WRITE_PROTECT 0x30U // permanent or temporary, in the lowest word of the response
 
 enum {
     MILLISECOND = 1000,
@@ -181,7 +185,7 @@ static bool resetLines(struct SdCard* card, uint32_t lines)
     return waitClear(card, EMMC_CONTROL1, lines, 100 * MILLISECOND);
 }
 
-static void copyBlock(struct SdCard* card, uint8_t* data, uint32_t bytes)
+static void takeBlock(struct SdCard* card, uint8_t* data, uint32_t bytes)
 {
     if (!((uintptr_t)data & 3)) {
         uint32_t* words = (uint32_t*)(void*)data;
@@ -199,8 +203,30 @@ static void copyBlock(struct SdCard* card, uint8_t* data, uint32_t bytes)
     }
 }
 
-static bool transfer(struct SdCard* card, uint32_t command, uint32_t argument, uint8_t* data, uint32_t blocks)
+static void giveBlock(struct SdCard* card, const uint8_t* data, uint32_t bytes)
 {
+    if (!((uintptr_t)data & 3)) {
+        const uint32_t* words = (const uint32_t*)(const void*)data;
+        for (uint32_t i = 0; i < bytes / 4; ++i) {
+            writeData(card->registers, EMMC_DATA, words[i]);
+        }
+        return;
+    }
+
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        union { uint32_t word; uint8_t bytes[4]; } value;
+        for (unsigned j = 0; j < 4; ++j) {
+            value.bytes[j] = data[i + j];
+        }
+        writeData(card->registers, EMMC_DATA, value.word);
+    }
+}
+
+// The command says which of the two buffers is used: input with FROM_CARD, else output.
+static bool transfer(struct SdCard* card, uint32_t command, uint32_t argument, uint8_t* input, const uint8_t* output,
+    uint32_t blocks)
+{
+    uint32_t ready = command & FROM_CARD ? EVENT_READ_READY : EVENT_WRITE_READY;
     bool busy = (command & RESPONSE_MASK) == RESPONSE_BUSY;
     uint32_t inhibit = STATUS_COMMAND_BUSY;
     if ((command & WITH_DATA) || (busy && (command & ABORT) != ABORT)) {
@@ -227,13 +253,17 @@ static bool transfer(struct SdCard* card, uint32_t command, uint32_t argument, u
     }
 
     for (uint32_t i = 0; i < blocks; ++i) {
-        if (!waitEvent(card, EVENT_READ_READY, DATA_TIMEOUT)) {
+        if (!waitEvent(card, ready, DATA_TIMEOUT)) {
             return false;
         }
 
-        // Acknowledge first: emptying the buffer lets the next block raise the event again.
-        writeRegister(card->registers, EMMC_EVENTS, EVENT_READ_READY);
-        copyBlock(card, data + i * SD_BLOCK_BYTES, SD_BLOCK_BYTES);
+        // Acknowledge first: emptying or filling the buffer lets the next block raise the event again.
+        writeRegister(card->registers, EMMC_EVENTS, ready);
+        if (command & FROM_CARD) {
+            takeBlock(card, input + i * SD_BLOCK_BYTES, SD_BLOCK_BYTES);
+        } else {
+            giveBlock(card, output + i * SD_BLOCK_BYTES, SD_BLOCK_BYTES);
+        }
     }
 
     if (busy || blocks) {
@@ -248,7 +278,7 @@ static bool transfer(struct SdCard* card, uint32_t command, uint32_t argument, u
 
 static bool sendCommand(struct SdCard* card, uint32_t command, uint32_t argument)
 {
-    if (transfer(card, command, argument, NULL, 0)) {
+    if (transfer(card, command, argument, NULL, NULL, 0)) {
         return true;
     }
 
@@ -430,6 +460,7 @@ bool openSdCard(struct SdCard* card)
     }
 
     card->sectors = capacity(card->response);
+    card->write_protected = (card->response[0] & CSD_WRITE_PROTECT) != 0;
     if (!card->sectors) {
         return false;
     }
@@ -463,7 +494,8 @@ static bool recover(struct SdCard* card)
     // Refused when the card has already stopped.
     sendCommand(card, STOP, 0);
 
-    struct Deadline deadline = startDeadline(card, 500 * MILLISECOND);
+    // A card may take 500 ms to program what it has got.
+    struct Deadline deadline = startDeadline(card, 1000 * MILLISECOND);
     for (;;) {
         if (sendCommand(card, SEND_STATUS, card->address) && CARD_STATE(card->response[0]) == STATE_TRANSFER) {
             return setDivider(card, card->divider * 2);
@@ -482,7 +514,7 @@ static bool readChunk(struct SdCard* card, uint32_t sector, uint32_t count, uint
     uint32_t argument = card->blocks ? sector : sector * SD_BLOCK_BYTES;
 
     for (unsigned attempt = 0; attempt < ATTEMPTS; ++attempt) {
-        if (transfer(card, count > 1 ? READ_MULTIPLE : READ_SINGLE, argument, data, count) &&
+        if (transfer(card, count > 1 ? READ_MULTIPLE : READ_SINGLE, argument, data, NULL, count) &&
             !(card->response[0] & CARD_ERRORS)) {
             return true;
         }
@@ -500,9 +532,62 @@ static bool readChunk(struct SdCard* card, uint32_t sector, uint32_t count, uint
     return false;
 }
 
+// The card takes the data first and programs it afterwards: what went wrong then is only in its status.
+static bool finishWrite(struct SdCard* card, bool stopped)
+{
+    // The controller keeps the answer to its own STOP there. Reading the status again would not show these errors.
+    if (stopped && (readRegister(card->registers, EMMC_RESPONSE + 12) & CARD_ERRORS)) {
+        return false;
+    }
+
+    struct Deadline deadline = startDeadline(card, DATA_TIMEOUT);
+    for (;;) {
+        if (!sendCommand(card, SEND_STATUS, card->address) || (card->response[0] & CARD_ERRORS)) {
+            return false;
+        }
+
+        if (CARD_STATE(card->response[0]) == STATE_TRANSFER) {
+            return true;
+        }
+
+        if (expired(card, &deadline)) {
+            return false;
+        }
+    }
+}
+
+static bool writeChunk(struct SdCard* card, uint32_t sector, uint32_t count, const uint8_t* data)
+{
+    uint32_t argument = card->blocks ? sector : sector * SD_BLOCK_BYTES;
+
+    // The same data to the same place again does no harm.
+    for (unsigned attempt = 0; attempt < ATTEMPTS; ++attempt) {
+        if (transfer(card, count > 1 ? WRITE_MULTIPLE : WRITE_SINGLE, argument, NULL, data, count) &&
+            !(card->response[0] & CARD_ERRORS) && finishWrite(card, count > 1)) {
+            return true;
+        }
+
+        uint32_t error = card->error;
+        if (!recover(card)) {
+            card->error = error;
+            card->failed = true;
+            return false;
+        }
+
+        card->error = error;
+    }
+
+    return false;
+}
+
+static bool validRange(const struct SdCard* card, uint32_t sector, uint32_t count, const void* data)
+{
+    return !card->failed && data && sector <= card->sectors && count <= card->sectors - sector;
+}
+
 bool readSdCard(struct SdCard* card, uint32_t sector, uint32_t count, void* data)
 {
-    if (card->failed || !data || sector > card->sectors || count > card->sectors - sector) {
+    if (!validRange(card, sector, count, data)) {
         return false;
     }
 
@@ -516,6 +601,27 @@ bool readSdCard(struct SdCard* card, uint32_t sector, uint32_t count, void* data
         sector += chunk;
         count -= chunk;
         output += chunk * SD_BLOCK_BYTES;
+    }
+
+    return true;
+}
+
+bool writeSdCard(struct SdCard* card, uint32_t sector, uint32_t count, const void* data)
+{
+    if (!validRange(card, sector, count, data) || card->write_protected) {
+        return false;
+    }
+
+    const uint8_t* input = data;
+    while (count) {
+        uint32_t chunk = count < SD_MAX_BLOCKS ? count : SD_MAX_BLOCKS;
+        if (!writeChunk(card, sector, chunk, input)) {
+            return false;
+        }
+
+        sector += chunk;
+        count -= chunk;
+        input += chunk * SD_BLOCK_BYTES;
     }
 
     return true;

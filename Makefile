@@ -3,8 +3,8 @@
 # "make test" runs the card code on the PC.
 NAME = brcm-emmc.device
 VERSION = 0
-REVISION = 2
-DATE = 1.1.2027
+REVISION = 3
+DATE = 2.1.2027
 IMAGE = amigadev/crosstools:ppc-amigaos
 
 CC = ppc-amigaos-gcc

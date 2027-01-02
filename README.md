@@ -1,12 +1,14 @@
 # brcm-emmc.device for AmigaOS 4
 
-Kickstart module for AmigaOS 4.1 Classic under Emu68 on a Raspberry Pi 4 or 400: the SD card, **read-only**, without
+Kickstart module for AmigaOS 4.1 Classic under Emu68 on a Raspberry Pi 4 or 400: the SD card, without
 interrupts nor DMA. It lets `diskboot.kmod` see the card the Pi started from.
 
-- No command that writes to the card exists in the code. Writes return `TDERR_WriteProt`.
+- **Read-only unless the settings say otherwise**: writes return `TDERR_WriteProt`, except on the units named by `WRITE`.
+  The whole card (unit 0) and hidden units can never be written to.
+- A write is answered once the card has programmed the data and reports no error. Nothing is held back in the driver.
 - Unit 0 is the whole card, units 1 to 4 the MBR partitions of type `0x76` (or GPT equivalents), in order.
 - `brcm-emmc.config`, a text file in the KickLayout (optional): `HIDE 1` makes unit 1 impossible to open, for a partition
-  that is not for AmigaOS 4. Several units on a line, `;` for a comment. The other units keep their numbers. A card with a
+  that is not for AmigaOS 4. `WRITE 2` makes unit 2 writable. Several units on a line, `;` for a comment. The other units keep their numbers. A card with a
   FAT partition also needs `HIDE 0`: `diskboot` finds that partition through unit 0, and DOS may try to start from it.
 - Trackdisk, TD64, NSD and SCSI-direct commands.
 
@@ -32,6 +34,12 @@ MODULE Pi400/diskboot.config
 ```
 
 with `brcm-emmc.device 5 1` in `diskboot.config`.
+
+## State
+
+0.3. Reading and writing run on a Raspberry Pi 400 (2027-01-02): twelve files written by AmigaOS 4 to an FFS volume were
+identical after a restart of the machine. In QEMU the image of the card was also compared from outside: the boot partition,
+the partition tables and the other volume of the unit had not changed. Tried with one card only: use one you can lose.
 
 ## Limits
 

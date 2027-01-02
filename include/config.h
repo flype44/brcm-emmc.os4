@@ -5,7 +5,8 @@
 #include <stdint.h>
 
 struct DriverConfig {
-    uint32_t hidden; // one bit per unit, 0 to 31
+    uint32_t hidden;   // one bit per unit, 0 to 31
+    uint32_t writable;
 };
 
 // NUL-terminated text, one option per line, ';' starts a comment. Lines that

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 // SD card behind the SDHCI controller of the BCM2711 (EMMC2), polled, one block of CPU copies at a time.
-// Read-only: no command that writes to the card exists in this driver.
+// writeSdCard() is the only function that changes the card.
 
 enum { SD_BLOCK_BYTES = 512, SD_MAX_BLOCKS = 128 };
 
@@ -25,6 +25,7 @@ struct SdCard {
     uint32_t error;              // last interrupt status with an error, zero after a timeout
     enum SdStage stage;          // how far openSdCard() came
     bool blocks;                 // addressed by blocks (SDHC, SDXC), not by bytes
+    bool write_protected;        // by the card itself
     bool failed;
 };
 
@@ -32,3 +33,6 @@ struct SdCard {
 // with its clock running: the clock divider found here is the only hint of the base clock.
 bool openSdCard(struct SdCard* card);
 bool readSdCard(struct SdCard* card, uint32_t sector, uint32_t count, void* data);
+// True once the card has programmed everything and reports no error. After a failure the sectors may hold the old data,
+// the new data, or neither.
+bool writeSdCard(struct SdCard* card, uint32_t sector, uint32_t count, const void* data);

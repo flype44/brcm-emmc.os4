@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-// HIDE <unit> [<unit> ...]   these units cannot be opened
+// HIDE <unit> [<unit> ...]    these units cannot be opened
+// WRITE <unit> [<unit> ...]   these units can be written to, all others are read-only
 #include "config.h"
+
+#include <stddef.h>
 
 static bool isBlank(char c)
 {
@@ -75,8 +78,12 @@ bool readConfig(const char* text, struct DriverConfig* config)
 
     while (*text) {
         text = skipBlanks(text);
-        if (!isEnd(*text) && (!readKeyword(&text, "HIDE") || !readUnits(text, &config->hidden))) {
-            understood = false;
+        if (!isEnd(*text)) {
+            uint32_t* units = readKeyword(&text, "HIDE") ? &config->hidden :
+                readKeyword(&text, "WRITE") ? &config->writable : NULL;
+            if (!units || !readUnits(text, units)) {
+                understood = false;
+            }
         }
 
         while (*text && *text != '\n') {

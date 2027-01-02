@@ -12,9 +12,13 @@ static const UWORD supported[] = {CMD_READ, CMD_WRITE, CMD_UPDATE, CMD_CLEAR,
     TD_PROTSTATUS, TD_MOTOR, TD_READ64, TD_WRITE64, TD_FORMAT64,
     NSCMD_DEVICEQUERY, NSCMD_TD_READ64, NSCMD_TD_WRITE64, NSCMD_TD_FORMAT64, HD_SCSICMD, 0};
 
-LONG readBlocks(struct DiskUnit* unit, APTR data, uint64_t offset, ULONG length, ULONG* actual)
+LONG moveBlocks(struct DiskUnit* unit, enum Direction direction, APTR data, uint64_t offset, ULONG length, ULONG* actual)
 {
     *actual = 0;
+    if (direction == TO_DISK && !unit->writable) {
+        return TDERR_WriteProt;
+    }
+
     if (offset % SD_BLOCK_BYTES || length % SD_BLOCK_BYTES) {
         return IOERR_BADLENGTH;
     }
@@ -35,7 +39,10 @@ LONG readBlocks(struct DiskUnit* unit, APTR data, uint64_t offset, ULONG length,
         }
 
         ULONG chunk = count < SD_MAX_BLOCKS ? count : SD_MAX_BLOCKS;
-        if (!readSdCard(unit->card, unit->first + (ULONG)block, chunk, (UBYTE*)data + *actual)) {
+        ULONG sector = unit->first + (ULONG)block;
+        UBYTE* part = (UBYTE*)data + *actual;
+        if (!(direction == TO_DISK ? writeSdCard(unit->card, sector, chunk, part)
+                                   : readSdCard(unit->card, sector, chunk, part))) {
             return TDERR_NotSpecified;
         }
 
@@ -59,29 +66,30 @@ void performIO(struct IOStdReq* request)
             performScsi(request);
             break;
         case CMD_READ:
-        case TD_READ64:
-        case NSCMD_TD_READ64: {
-            uint64_t offset = request->io_Offset;
-            if (command != CMD_READ) {
-                offset |= (uint64_t)high << 32;
-            }
-
-            request->io_Error = readBlocks(unit, request->io_Data, offset, request->io_Length, &request->io_Actual);
+            request->io_Error = moveBlocks(unit, FROM_DISK, request->io_Data, request->io_Offset, request->io_Length,
+                &request->io_Actual);
             break;
-        }
-
+        case TD_READ64:
+        case NSCMD_TD_READ64:
+            request->io_Error = moveBlocks(unit, FROM_DISK, request->io_Data, (uint64_t)high << 32 | request->io_Offset,
+                request->io_Length, &request->io_Actual);
+            break;
         case CMD_WRITE:
         case TD_FORMAT:
+            request->io_Error = moveBlocks(unit, TO_DISK, request->io_Data, request->io_Offset, request->io_Length,
+                &request->io_Actual);
+            break;
         case TD_WRITE64:
         case TD_FORMAT64:
         case NSCMD_TD_WRITE64:
         case NSCMD_TD_FORMAT64:
-            request->io_Error = TDERR_WriteProt;
+            request->io_Error = moveBlocks(unit, TO_DISK, request->io_Data, (uint64_t)high << 32 | request->io_Offset,
+                request->io_Length, &request->io_Actual);
             break;
         case TD_PROTSTATUS:
-            request->io_Actual = 1;
+            request->io_Actual = !unit->writable;
             break;
-        case CMD_UPDATE: // Nothing is ever written.
+        case CMD_UPDATE: // Nothing is held back: a write is answered when it is on the card.
         case CMD_CLEAR:
         case TD_CHANGENUM:
         case TD_MOTOR:

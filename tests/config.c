@@ -25,8 +25,21 @@ static void check(const char* text, bool understood, uint32_t hidden)
     free(copy);
 }
 
+static void checkWritable(const char* text, bool understood, uint32_t hidden, uint32_t writable)
+{
+    struct DriverConfig config = { 0 };
+    if (readConfig(text, &config) != understood || config.hidden != hidden || config.writable != writable) {
+        printf("FAILED \"%s\": %08x %08x\n", text, (unsigned)config.hidden, (unsigned)config.writable);
+        ++failures;
+    }
+}
+
 int main(void)
 {
+    checkWritable("HIDE 0 1\nWRITE 2\n", true, 3, 4);
+    checkWritable("write 2 3 ; both\n", true, 0, 12);
+    checkWritable("HIDE 0 1\n; WRITE 2\n", true, 3, 0);
+    checkWritable("WRITE\nWRITE 2 x\nWRITE2\nWRITES 2\nWRITE 32\n", false, 0, 0);
     check("", true, 0);
     check("; HIDE 1\n\n  \t\r\n", true, 0);
     check("HIDE 1", true, 2);

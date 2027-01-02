@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 // Runs the driver core against a small model of the controller and of a card. The model refuses what a card refuses:
-// wrong state, wrong address, a clock too fast for the phase, and any command which is not on the read-only list.
+// wrong state, wrong address, a clock too fast for the phase, and any command the driver has no reason to send. Sectors
+// that were written are kept, all others hold a pattern.
 #include "registers.h"
 #include "sdcard.h"
 
@@ -11,7 +12,7 @@
 static int failures;
 #define CHECK(x) do { if (!(x)) { printf("%s:%d: %s\n", __FILE__, __LINE__, #x); ++failures; } } while (0)
 
-enum { IDLE, READY, IDENT, STANDBY, TRANSFER, SENDING };
+enum { IDLE, READY, IDENT, STANDBY, TRANSFER, SENDING, RECEIVING, PROGRAMMING };
 enum { BASE_MHZ = 250 };
 
 static struct {
@@ -22,13 +23,49 @@ static struct {
     int version1, byte_addressed, no_card, dead_timer, stuck_reset;
     int fail_reads, fail_block;
     uint32_t fail_error, sectors, busy_polls;
+    int fail_writes, write_protected, program_polls;
+    uint32_t stop_error, program_error; // card status, shown once
     // Observations
     unsigned commands[64], fastest_khz, illegal;
 } sim;
 
+enum { KEPT = 400 };
+static struct { uint32_t sector; uint8_t data[512]; } kept[KEPT];
+static unsigned kept_count;
+static uint8_t incoming[512];
+
+static uint8_t* find(uint32_t sector)
+{
+    for (unsigned i = 0; i < kept_count; ++i) {
+        if (kept[i].sector == sector) {
+            return kept[i].data;
+        }
+    }
+    return NULL;
+}
+
+static void keep(uint32_t sector)
+{
+    uint8_t* place = find(sector);
+    if (!place) {
+        if (kept_count == KEPT) {
+            abort();
+        }
+        kept[kept_count].sector = sector;
+        place = kept[kept_count++].data;
+    }
+    memcpy(place, incoming, 512);
+}
+
 static uint8_t pattern(uint32_t sector, uint32_t byte)
 {
     return (uint8_t)(sector * 7 + (sector >> 8) + byte * 13 + (byte >> 8));
+}
+
+static uint8_t content(uint32_t sector, uint32_t byte)
+{
+    uint8_t* place = find(sector);
+    return place ? place[byte] : pattern(sector, byte);
 }
 
 static uint32_t clockKhz(void)
@@ -124,7 +161,7 @@ static void command(uint32_t value)
                 sim.response[2] = 9 << 8;
                 sim.response[1] = ((sim.sectors >> 10) - 1) << 8;
             }
-            answer(0);
+            answer(sim.write_protected ? 0x10 : 0);
             break;
         case 7:
             CHECK(sim.state == STANDBY && sim.argument == 0x12340000);
@@ -142,7 +179,7 @@ static void command(uint32_t value)
             answer(status);
             break;
         case 12:
-            if (sim.state == SENDING) {
+            if (sim.state == SENDING || sim.state == RECEIVING) {
                 sim.state = TRANSFER;
                 answer(status);
                 sim.events |= 2;
@@ -152,8 +189,38 @@ static void command(uint32_t value)
             break;
         case 13:
             CHECK(sim.argument == 0x12340000);
-            answer(status);
+            if (sim.state == PROGRAMMING && !sim.program_polls--) {
+                sim.state = TRANSFER;
+            }
+            answer((uint32_t)sim.state << 9 | sim.program_error);
+            sim.program_error = 0;
             break;
+        case 24:
+        case 25: {
+            uint32_t count = sim.blocks >> 16;
+            CHECK(sim.state == TRANSFER && (sim.blocks & 0xfff) == 512);
+            CHECK(sim.wide == !!(sim.control0 & 2));
+            CHECK(index == 24 ? count == 1 : count > 1 && count <= 128);
+            CHECK(!(value & 0x10) && (value & 0x200000) && !!(value & 4) == (index == 25));
+            uint32_t sector = sim.argument;
+            if (sim.byte_addressed) {
+                CHECK(!(sector & 511));
+                sector /= 512;
+            }
+            sim.position = sector;
+            sim.left = count;
+            sim.offset = 0;
+            sim.state = RECEIVING;
+            answer(status);
+            if (sim.fail_writes && sim.fail_block == 0) {
+                --sim.fail_writes;
+                sim.fail_block = -1;
+                fail(sim.fail_error);
+            } else {
+                sim.events |= 0x10;
+            }
+            break;
+        }
         case 17:
         case 18: {
             uint32_t count = sim.blocks >> 16;
@@ -234,7 +301,7 @@ uint32_t readData(volatile uint8_t* base, uint32_t offset)
     CHECK(!(sim.events & 0x20));
     uint8_t bytes[4];
     for (unsigned i = 0; i < 4; ++i) {
-        bytes[i] = pattern(sim.position, sim.offset + i);
+        bytes[i] = content(sim.position, sim.offset + i);
     }
     sim.offset += 4;
     if (sim.offset == 512) {
@@ -255,8 +322,37 @@ uint32_t readData(volatile uint8_t* base, uint32_t offset)
     return value;
 }
 
+void writeData(volatile uint8_t* base, uint32_t offset, uint32_t value)
+{
+    CHECK(base == (void*)0x1000 && offset == 0x20 && sim.left && sim.state == RECEIVING);
+    CHECK(!(sim.events & 0x10));
+    memcpy(incoming + sim.offset, &value, 4);
+    sim.offset += 4;
+    if (sim.offset < 512) {
+        return;
+    }
+
+    sim.offset = 0;
+    if (sim.fail_writes && sim.fail_block-- == 1) {
+        --sim.fail_writes;
+        fail(sim.fail_error); // the checksum was wrong: the card does not keep the block
+        return;
+    }
+
+    keep(sim.position++);
+    if (--sim.left) {
+        sim.events |= 0x10;
+    } else {
+        sim.state = sim.program_polls ? PROGRAMMING : TRANSFER;
+        sim.response[3] = sim.stop_error;
+        sim.stop_error = 0;
+        sim.events |= 2;
+    }
+}
+
 static struct SdCard start(void)
 {
+    kept_count = 0;
     memset(&sim, 0, sizeof(sim));
     sim.now = 0xfffff000; // the timer wraps during the start
     sim.control1 = 4 << 8 | 7;
@@ -271,15 +367,113 @@ static struct SdCard start(void)
 static int same(const uint8_t* data, uint32_t sector, uint32_t count)
 {
     for (uint32_t i = 0; i < count * 512; ++i) {
-        if (data[i] != pattern(sector + i / 512, i % 512)) {
+        if (data[i] != content(sector + i / 512, i % 512)) {
             return 0;
         }
     }
     return 1;
 }
 
+static uint8_t fresh(uint32_t i)
+{
+    return (uint8_t)(i * 31 + (i >> 9) * 5 + 1);
+}
+
+// Write, look into the card itself, and at the sectors on both sides.
+static int written(struct SdCard* card, uint32_t sector, uint32_t count, unsigned shift)
+{
+    static uint8_t data[300 * 512 + 4];
+    for (uint32_t i = 0; i < count * 512; ++i) {
+        data[shift + i] = fresh(i);
+    }
+    if (!writeSdCard(card, sector, count, data + shift)) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < count * 512; ++i) {
+        uint8_t* place = find(sector + i / 512);
+        if (!place || place[i % 512] != fresh(i)) {
+            return 0;
+        }
+    }
+    return kept_count == count && sim.state == TRANSFER;
+}
+
+static void testWrite(void)
+{
+    static uint8_t data[300 * 512];
+
+    struct SdCard card = start();
+    CHECK(openSdCard(&card) && !card.write_protected && written(&card, 5253120, 1, 0) && sim.commands[24] == 1);
+    CHECK(readSdCard(&card, 5253119, 3, data) && same(data, 5253119, 3));
+    card = start();
+    CHECK(openSdCard(&card) && written(&card, 5253120, 300, 0) && sim.commands[25] == 3);
+    CHECK(readSdCard(&card, 5253120, 300, data) && same(data, 5253120, 300));
+    card = start();
+    CHECK(openSdCard(&card) && written(&card, 77, 5, 1));
+    card = start();
+    CHECK(openSdCard(&card) && written(&card, card.sectors - 1, 1, 3) && !sim.illegal);
+
+    // Refused before any command: out of range, no data.
+    CHECK(!writeSdCard(&card, card.sectors, 1, data) && !writeSdCard(&card, card.sectors - 1, 2, data));
+    CHECK(!writeSdCard(&card, UINT32_MAX, UINT32_MAX, data) && !writeSdCard(&card, 0, 1, NULL));
+    CHECK(writeSdCard(&card, 4, 0, data) && sim.commands[24] + sim.commands[25] == 1);
+
+    // Reads never write.
+    card = start();
+    CHECK(openSdCard(&card) && readSdCard(&card, 9, 200, data) && !sim.commands[24] && !sim.commands[25]);
+
+    // A slow card: done only when the card says so.
+    for (uint32_t count = 1; count < 10; count += 8) {
+        card = start();
+        sim.program_polls = 50;
+        CHECK(openSdCard(&card) && written(&card, 1000, count, 0) && sim.commands[13] > 50);
+    }
+
+    // A checksum error in the first, a middle and the last block: written again, slower.
+    for (int block = 0; block <= 8; block += 4) {
+        card = start();
+        CHECK(openSdCard(&card));
+        uint32_t divider = card.divider;
+        sim.fail_writes = 1;
+        sim.fail_block = block;
+        CHECK(written(&card, 1000, 8, 0) && sim.commands[25] == 2 && card.divider == divider * 2 && !card.failed);
+    }
+
+    // Errors the card tells after the data only: in the answer to STOP, and in its status.
+    card = start();
+    CHECK(openSdCard(&card));
+    sim.stop_error = 1 << 19;
+    CHECK(written(&card, 1000, 8, 0) && sim.commands[25] == 2);
+    card = start();
+    CHECK(openSdCard(&card));
+    sim.program_error = 1 << 19;
+    CHECK(written(&card, 1000, 1, 0) && sim.commands[24] == 2);
+
+    // Each attempt fails: an error, and the card can still be read.
+    card = start();
+    CHECK(openSdCard(&card));
+    for (unsigned i = 0; i < 4; ++i) {
+        sim.fail_writes = 1;
+        sim.fail_block = 0;
+        sim.fail_error = 0;
+        CHECK(written(&card, 9, 2, 0));
+    }
+    CHECK(!card.failed && !sim.illegal);
+
+    // Protected by its own register.
+    card = start();
+    sim.write_protected = 1;
+    CHECK(openSdCard(&card) && card.write_protected && !writeSdCard(&card, 5, 1, data) && !sim.commands[24]);
+
+    // Addressed by bytes.
+    card = start();
+    sim.version1 = sim.byte_addressed = 1;
+    CHECK(openSdCard(&card) && written(&card, 2097150, 2, 0) && !sim.illegal);
+}
+
 int main(void)
 {
+    testWrite();
     static uint8_t data[300 * 512 + 8];
     struct SdCard card = start();
 

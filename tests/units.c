@@ -47,8 +47,8 @@ static void APICALL debugPrint(struct ExecIFace* self, CONST_STRPTR format, ...)
     report("driver: %s", (unsigned long)format, 0);
 }
 
-// Unit 1 is hidden: it keeps its number, and cannot be opened.
-static const struct Resident settings = { .rt_Init = (APTR)"; test\nHIDE 1\n" };
+// Unit 1 is hidden: it keeps its number, and cannot be opened. Of the three asked for, only unit 2 can be written to.
+static const struct Resident settings = { .rt_Init = (APTR)"; test\nHIDE 1\nWRITE 0 1 2\n" };
 
 static struct Resident* APICALL findResident(struct ExecIFace* self, CONST_STRPTR name)
 {
@@ -157,6 +157,28 @@ int testUnits(void (*output)(const char* text, unsigned long a, unsigned long b)
     CHECK(run(first, CMD_READ, 100, 0, 512, data, &actual) == IOERR_BADLENGTH);
     CHECK(run(first, CMD_WRITE, 0, 0, 512, data, &actual) == TDERR_WriteProt && !actual);
     CHECK(!run(first, TD_PROTSTATUS, 0, 0, 0, NULL, &actual) && actual);
+
+    CHECK(!card->writable && !first->writable && second->writable);
+    CHECK(run(card, CMD_WRITE, 0, 0, 512, data, &actual) == TDERR_WriteProt && !actual);
+    CHECK(run(card, TD_FORMAT64, 0, 1, 512, data, &actual) == TDERR_WriteProt && !actual);
+    CHECK(!run(second, TD_PROTSTATUS, 0, 0, 0, NULL, &actual) && !actual);
+
+    // The last sector of unit 2, put back afterwards; nothing behind it.
+    static UBYTE before[512], after[512];
+    ULONG end = (second->count - 1) % 0x800000 * 512, high = (second->count - 1) / 0x800000;
+    CHECK(!run(second, TD_READ64, end, high, 512, before, &actual));
+    for (unsigned i = 0; i < 512; ++i) {
+        data[i] = i * 7 + 3;
+    }
+    CHECK(!run(second, TD_WRITE64, end, high, 512, data, &actual) && actual == 512);
+    CHECK(!run(card, TD_READ64, (second->first + second->count - 1) % 0x800000 * 512,
+        (second->first + second->count - 1) / 0x800000, 512, after, &actual));
+    for (unsigned i = 0; i < 512; ++i) {
+        CHECK(after[i] == data[i]);
+    }
+    CHECK(!run(second, NSCMD_TD_WRITE64, end, high, 512, before, &actual) && actual == 512);
+    CHECK(run(second, TD_WRITE64, end, high, 1024, data, &actual) == TDERR_SeekError && !actual);
+    CHECK(run(second, CMD_WRITE, 100, 0, 512, data, &actual) == IOERR_BADLENGTH && !actual);
 
     struct DriveGeometry geometry;
     CHECK(!run(first, TD_GETGEOMETRY, 0, 0, sizeof(geometry), &geometry, &actual));
