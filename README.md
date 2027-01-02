@@ -37,9 +37,11 @@ with `brcm-emmc.device 5 1` in `diskboot.config`.
 
 ## State
 
-0.3. Reading and writing run on a Raspberry Pi 400 (2027-01-02): twelve files written by AmigaOS 4 to an FFS volume were
-identical after a restart of the machine. In QEMU the image of the card was also compared from outside: the boot partition,
-the partition tables and the other volume of the unit had not changed. Tried with one card only: use one you can lose.
+0.4. SmartFilesystem works too: a whole AmigaOS 4.1 was installed on an SFS volume and starts from it (2027-01-02). 0.3
+made its `Mount` hang, because `Open` returned no error code to diskcache.library. Reading and writing run on a
+Raspberry Pi 400 (2027-01-02): twelve files written by AmigaOS 4 to an FFS volume were identical after a restart of the
+machine. In QEMU the image of the card was also compared from outside: the boot partition, the partition tables and the
+other volume of the unit had not changed. Tried with one card only: use one you can lose.
 
 ## Limits
 

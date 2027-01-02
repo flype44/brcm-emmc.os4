@@ -16,7 +16,8 @@ static ULONG release(struct DeviceManagerInterface* self)
     return __atomic_fetch_sub(&self->Data.RefCount, 1, __ATOMIC_RELAXED);
 }
 
-static void deviceOpen(struct DeviceManagerInterface* self, struct IORequest* request, ULONG number, ULONG flags)
+// The SDK declares no result, but diskcache.library 3.30 (used by SmartFilesystem) takes the value returned as the error.
+static LONG deviceOpen(struct DeviceManagerInterface* self, struct IORequest* request, ULONG number, ULONG flags)
 {
     (void)flags;
     struct SdDevice* base = (struct SdDevice*)self->Data.LibBase;
@@ -36,7 +37,9 @@ static void deviceOpen(struct DeviceManagerInterface* self, struct IORequest* re
         request->io_Error = error ? error : IOERR_BADLENGTH;
     }
 
+    const LONG result = request->io_Error;
     exec->Permit();
+    return result;
 }
 
 static APTR deviceClose(struct DeviceManagerInterface* self, struct IORequest* request)
